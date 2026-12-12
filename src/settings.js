@@ -26,7 +26,7 @@ export const Config = z ? z.object({
   size: choice(Object.keys(SIZES), 'medium').description('大小').volatile(),
   reduceMotion: z.boolean().default(false).description('减少动态效果').volatile(),
   popups: z.boolean().default(true).description('开始、完成、需要确认时弹出提醒').volatile(),
-  details: z.boolean().default(true).description('在灵动岛中显示任务标题、计划与工具').volatile(),
+  details: z.boolean().default(true).description('显示任务内容和快捷操作，关闭后用量窗口也只显示汇总').volatile(),
   balance: z.boolean().default(true).description('空闲时显示 DeepSeek 账户余额').volatile(),
   questions: z.boolean().default(true).description('在灵动岛中回答 Agent 的提问').volatile(),
   approvals: z.boolean().default(true).description('在灵动岛中批准或拒绝权限请求').volatile(),

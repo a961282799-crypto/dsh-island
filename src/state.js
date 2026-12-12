@@ -20,11 +20,11 @@ const count = value => Number.isFinite(value) && value > 0 ? value : 0;
 // model id, token counts and the final reply of a finished turn. Never prompts, reasoning,
 // in-progress text or tool arguments.
 export class ActivityStore {
-  constructor(now = Date.now) { this.now = now; this.sessions = new Map(); this.finished = []; }
+  constructor(now = Date.now) { this.now = now; this.sessions = new Map(); this.finished = []; this.turnSerial = 0; }
   entry(id) {
     if (!id) return null;
     if (!this.sessions.has(id)) this.sessions.set(id, {
-      id, state: 'idle', title: '', updated: this.now(), started: 0, ended: 0,
+      id, state: 'idle', title: '', updated: this.now(), started: 0, ended: 0, turnId: 0,
       tools: new Map(), approvals: new Set(), questions: new Set(),
       todos: [], trail: [], toolCount: 0, model: '', contextTokens: 0, contextWindow: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, lastText: '', reply: ''
     });
@@ -33,6 +33,8 @@ export class ActivityStore {
   set(id, state, extra = {}) {
     const entry = this.entry(id);
     if (!entry) return;
+    // The host may attach mid-turn. Issue a fresh identity even for turns in the same millisecond.
+    if (state === 'thinking' && Object.hasOwn(extra, 'started')) entry.turnId = ++this.turnSerial;
     Object.assign(entry, extra);
     if (entry.state !== state) { entry.state = state; entry.updated = this.now(); }
   }
@@ -131,7 +133,7 @@ export class ActivityStore {
     const todos = e?.todos ?? [];
     return {
       state: e?.state ?? 'idle', title: e?.title ?? '', sessionId: e?.id ?? null,
-      started: e?.started ?? 0, ended: e?.ended ?? 0,
+      started: e?.started ?? 0, ended: e?.ended ?? 0, turnId: e?.turnId ?? 0,
       activeCount: rows.filter(e => !FINISHED.includes(e.state)).length,
       tool: e ? [...e.tools.values()].at(-1) ?? '' : '',
       detail: e ? {

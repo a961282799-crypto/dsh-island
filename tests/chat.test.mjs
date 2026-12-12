@@ -46,11 +46,41 @@ test('a message is refused for an empty text, another conversation, a closed swi
   assert.deepEqual(await old.send('a','hi'),{ok:false,reason:'当前 Harness 版本不支持从灵动岛发送'});
 });
 
-test('the island snapshot carries the conversation, without title or reply when details are hidden',()=>{
+test('the island snapshot hides the entire composer when details are off',()=>{
   const s=new ActivityStore();finish(s,'a','任务 A','回复内容');const ctx=ctxWith([agent('a')]);const chat=new ChatDesk(ctx);
   const snap=islandSnapshot(ctx,s,new Set(),null,{chat,prefs:{details:true}});
   assert.deepEqual([snap.chat.sessionId,snap.chat.title,snap.chat.reply],['a','任务 A','回复内容']);
   const hidden=islandSnapshot(ctx,s,new Set(),null,{chat,prefs:{details:false}});
-  assert.deepEqual([hidden.chat.title,hidden.chat.reply],['','']);
+  assert.equal(hidden.chat,null);
+  assert.doesNotMatch(JSON.stringify(hidden),/任务 A|回复内容/);
+  assert.equal(chat.targets.size,0);
   assert.equal(islandSnapshot(ctx,s,new Set(),null,{}).chat,null);
+});
+
+test('only displayed top-level alternatives can receive a pinned draft after a priority change', async()=>{
+  const s=new ActivityStore(),a=agent('A','running'),b=agent('B','running'),sub={...agent('sub','running'),sub:true};
+  const calls=[],ctx=ctxWith([a,b,sub],{prompt:async request=>{calls.push(request);return {accepted:true};}});
+  const known=new Set(),chat=new ChatDesk(ctx);
+  for(const id of ['A','B','sub'])s.event(id,{type:'turn/start'});
+  s.event('B',{type:'tool/call',data:{callId:'1',name:'read'}});
+  const snap=islandSnapshot(ctx,s,known,null,{chat});
+  assert.equal(snap.chat.sessionId,'B');
+  assert.deepEqual(snap.chat.alternatives.map(x=>x.sessionId),['A']);
+  assert.equal((await chat.send('A','A only')).ok,true);
+  assert.equal((await chat.send('sub','no')).ok,false);
+  s.sessions.delete('A');islandSnapshot(ctx,s,known,null,{chat});
+  assert.equal((await chat.send('A','old')).ok,false);
+  assert.deepEqual(calls.map(x=>x.sessionId),['A']);
+});
+
+test('negative, absent and timed-out acknowledgements never count as a successful send', async()=>{
+  const s=new ActivityStore();
+  finish(s,'a','任务 A','回复');
+  for(const prompt of [async()=>({accepted:false}), async()=>undefined, async()=>{throw new DOMException('timeout','TimeoutError');}]){
+    const chat=new ChatDesk(ctxWith([agent('a')],{prompt}));
+    chat.target(s,new Set(['a']),'a');
+    const result=await chat.send('a','保留原文');
+    assert.equal(result.ok,false);
+    assert.match(result.reason,/核对/);
+  }
 });

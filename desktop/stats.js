@@ -3,7 +3,7 @@ const api = window.usageStats;
 const $ = id => document.getElementById(id);
 const NS = 'http://www.w3.org/2000/svg';
 const SERIES = [['cacheRead', '缓存命中', 'var(--s-cache)'], ['input', '未命中输入', 'var(--s-input)'], ['output', '输出', 'var(--s-output)']];
-let range = 'today', data = null;
+let range = 'today', data = null, privateMode = false;
 
 const tokens = n => !n ? '0' : n < 1000 ? String(Math.round(n)) : n < 1e6 ? `${(n / 1000).toFixed(n < 1e4 ? 1 : 0)}K` : n < 1e9 ? `${(n / 1e6).toFixed(n < 1e7 ? 2 : 1)}M` : `${(n / 1e9).toFixed(2)}B`;
 const money = n => n == null ? '—' : n === 0 ? '¥0' : n < 0.01 ? '<¥0.01' : `¥${n.toFixed(n < 100 ? 2 : 0)}`;
@@ -118,13 +118,31 @@ function renderSessions(d) {
 }
 
 function render(d) {
+  if (d?.reset) {
+    data = null;
+    privateMode = d.private === true;
+    $('main').setAttribute('aria-busy', 'true');
+    for (const id of ['models','sessions']) $(id).closest('section').hidden = true;
+    $('models').replaceChildren();
+    $('sessions').replaceChildren();
+    $('tip').hidden = true;
+    $('chart').replaceChildren();
+    $('source').textContent = '正在更新显示设置…';
+    return;
+  }
+  if (d && (d.range !== range || (privateMode && !d.private))) return;
   $('main').setAttribute('aria-busy', 'false');
   if (!d) { $('source').textContent = '暂时无法读取统计，请确认 Harness 正在运行。'; return; }
-  if (d.range !== range) return;
+  if (d.private) {
+    privateMode = true;
+    d = { ...d, models: [], sessions: [] };
+  }
   $('chart').classList.toggle('still', data?.range === d.range);
   data = d;
   const t = d.totals;
   $('source').replaceChildren(document.createTextNode(`来自 Harness 会话记录 · 已读取 ${d.scanned} 个会话`));
+  if (d.private) $('source').append(' · 已隐藏模型和会话详情');
+  for (const id of ['models','sessions']) $(id).closest('section').hidden = !!d.private;
   if (d.preview) $('source').append(el('span', { class: 'tag', text: '预览 · 示例数据' }));
   $('chart-title').textContent = d.byHour ? '今天 · 按小时' : `最近 ${d.buckets.length} 天 · 按天`;
   $('k-tokens').textContent = tokens(t.tokens);

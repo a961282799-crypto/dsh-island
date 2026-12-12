@@ -1,6 +1,6 @@
 {
   "name": "dsh-island",
-  "version": "0.6.4",
+  "version": "0.6.5",
   "description": "DeepSeek Harness 桌面灵动岛插件：实时任务状态、上下文占用、在灵动岛批准权限与回答提问、用量与费用统计（社区插件）",
   "type": "module",
   "license": "MIT",
@@ -60,6 +60,7 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "test:renderer": "node tests/renderer.mjs",
     "test:host": "node scripts/check-host.mjs",
     "test:desktop": "node tests/desktop.mjs",
     "preview": "node scripts/preview.mjs",

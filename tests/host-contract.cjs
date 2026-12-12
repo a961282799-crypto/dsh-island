@@ -38,6 +38,11 @@ async function main(){
   const req=createRequire(process.env.DSH_HOST_PACKAGE||'D:/deepseek harness/resources/app.asar/dsh/package.json');
   const manifest=require('../package.json');
   const {evaluatePluginCompatibility}=req('@deepseek-ai/dsh-app-boot');
+  const {compatibility}=require('../scripts/compatibility.cjs');
+  for (const [version, expected] of [['0.2.1-rc.5',false],['0.2.2-rc.1',true],['0.2.2-rc.5',true],['0.3.0-rc.1',true],['0.3.0',false]]) {
+    assert.equal(compatibility(req,manifest,version).compatible,expected,version);
+  }
+  console.log('PASS installer compatibility matches Harness for five host versions');
   const {satisfies}=req('semver');
   assert.equal(evaluatePluginCompatibility(manifest),undefined);
   assert.equal(satisfies(req('./package.json').version,manifest.peerDependencies['@deepseek-ai/dsh'],{includePrerelease:true}),true);

@@ -14,21 +14,25 @@ const REASONS = {
   'session/steer-unavailable': '这一轮已经结束，无法插话',
   'session/attachment-invalid': '消息内容无效',
   'gateway/bad-request': '消息内容无效',
-  'gateway/cancelled': '发送超时，请重试'
+  'gateway/cancelled': '发送状态未知，请先在 Harness 核对',
+  TimeoutError: '发送超时，请先在 Harness 核对',
+  AbortError: '发送中断，请先在 Harness 核对'
 };
 export function reasonOf(error) {
-  const code = error?.code ?? error?.name;
-  return REASONS[code] ?? 'Harness 没有接收这条消息';
+  // DOMException.code is numeric, while Harness remote errors use string codes.
+  const code = typeof error?.code === 'string' ? error.code : error?.name;
+  return Object.hasOwn(REASONS, code) ? REASONS[code] : '未确认发送结果，请先在 Harness 核对';
 }
 
 export class ChatDesk {
-  constructor(ctx) { this.ctx = ctx; this.enabled = true; this.last = null; }
+  constructor(ctx) { this.ctx = ctx; this.enabled = true; this.last = null; this.targets = new Set(); }
   running(id) { try { return this.ctx.agents?.get?.(id)?.status === 'running'; } catch { return false; } }
   /**
    * The conversation the island continues: the task on show, else the most recently active top-level one.
    * @param known - session ids seen as top-level tasks; sub-agents never become a target.
    */
-  target(store, known, shownId) {
+  target(store, known, shownId, rows = []) {
+    this.targets.clear();
     if (!this.enabled) return null;
     const ok = id => typeof id === 'string' && known.has(id);
     let entry = ok(shownId) ? store.sessions.get(shownId) : undefined;
@@ -38,7 +42,15 @@ export class ChatDesk {
       this.last = { sessionId: entry.id, title: entry.title || (same ? this.last.title : ''), reply: entry.reply || '', state: entry.state };
     }
     if (!this.last) return null;
-    return { ...this.last, running: this.running(this.last.sessionId) };
+    this.targets.add(this.last.sessionId);
+    // A draft can stay on another displayed top-level session. Never accept arbitrary history IDs.
+    const alternatives = [];
+    for (const row of rows) {
+      if (!ok(row.id) || this.targets.has(row.id)) continue;
+      this.targets.add(row.id);
+      alternatives.push({ sessionId: row.id, title: row.title, state: row.state, running: this.running(row.id) });
+    }
+    return { ...this.last, running: this.running(this.last.sessionId), alternatives };
   }
   /**
    * Send one text message to the target conversation, exactly as Harness's own composer would.
@@ -46,7 +58,7 @@ export class ChatDesk {
    */
   async send(sessionId, text, mode = 'queue', { timeout = 30000 } = {}) {
     if (!this.enabled) return { ok: false, reason: '已在设置中关闭' };
-    if (!this.last || this.last.sessionId !== sessionId) return { ok: false, reason: '这个对话已经切换，请重新发送' };
+    if (!this.targets.has(sessionId)) return { ok: false, reason: '目标已不在列表中，请到 Harness 核对' };
     const body = clean(text);
     if (!body) return { ok: false, reason: '消息是空的' };
     if (body.length > MAX_MESSAGE) return { ok: false, reason: `消息太长（最多 ${MAX_MESSAGE} 字）` };
@@ -57,7 +69,8 @@ export class ChatDesk {
     const tz = timeZone();
     const request = { requestId: randomUUID(), sessionId, mode, content: [{ type: 'text', text: body }], ...(tz ? { clientTimeZone: tz } : {}) };
     try {
-      await service.prompt(request, AbortSignal.timeout(timeout));
+      const receipt = await service.prompt(request, AbortSignal.timeout(timeout));
+      if (receipt?.accepted !== true) return { ok: false, reason: '未收到接收确认，请先在 Harness 核对' };
       return { ok: true, mode };
     } catch (error) {
       return { ok: false, reason: reasonOf(error) };

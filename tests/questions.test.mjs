@@ -70,6 +70,30 @@ test('answers are checked against the question batch',()=>{
   assert.equal(answerable([{id:'a',question:'?',options:Array.from({length:9},(_,i)=>({label:String(i)}))}]),false);
 });
 
+test('long options retain distinct labels through validation and ambiguous labels fall back to Harness',()=>{
+  const prefix='长'.repeat(81),options=[{label:prefix+'甲'},{label:prefix+'乙'}];
+  const batch=[{id:'a',question:'选一个',options}];
+  assert.equal(answerable(batch),true);
+  const normalized=normalizeQuestions(batch);
+  assert.deepEqual(normalized[0].options.map(o=>o.label),options.map(o=>o.label));
+  const answer=[{id:'a',selected:[options[1].label]}];
+  assert.deepEqual(validateAnswers(normalized,answer),answer);
+  assert.equal(answerable([{...batch[0],options:[options[0],options[0]]}]),false);
+  assert.equal(answerable([batch[0],batch[0]]),false);
+});
+
+test('unavailable question UI is released when the overlay disappears or privacy is enabled',async()=>{
+  for(const first of [true,false]){
+    const desk=new QuestionDesk(fakeCtx());
+    const result=desk.intercept(timedRequest(agent('a'),new AbortController().signal),async()=>{throw Object.assign(new Error('no provider'),{code:'NO_PROVIDER'});});
+    if(first)await Promise.resolve();
+    desk.enabled=false;
+    await assert.rejects(result,{code:'NO_PROVIDER'});
+    assert.equal(desk.answer('c1',[]).ok,false);
+    assert.equal(desk.open.size,0);
+  }
+});
+
 test('continued questions are answered through userQuestions.answer and hidden once queued',()=>{
   const root=agent('r');const calls=[];
   const projections={stateOf:(session,unit)=>unit==='userQuestions'&&session===root.session?{questions:{active:[{callId:'k1',state:'continued',questions:Q},{callId:'k2',state:'open',questions:Q}]}}:undefined};

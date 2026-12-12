@@ -1,10 +1,14 @@
 import {STATES} from '../src/state.js';
+import {statusOnly} from '../src/privacy.js';
+import {createComposer} from './composer.js';
 
 const $=id=>document.getElementById(id);
 const island=$('island'),stage=$('stage'),bridge=window.island;
 let current={activity:{state:'idle'},settings:{position:'top-center',scale:1,motion:'full'}};
 let expanded=false,peek=false,burstUntil=0,lastState='',boundsFrame,burstTimer,peekTimer,leaveTimer,armTimer,hoverTimer,listKey='',autoOpened=false,hoverOpened=false,lastReply='';
-const drafts=new Map(),seenAsk=new Set(),seenApproval=new Map(),sentApproval=new Map();
+const drafts=new Map(),seenAsk=new Set(),sentApproval=new Map();
+let armed=null, visibleApproval=null, approvalTimer;
+const composer=createComposer(bridge,()=>{renderPanel(current);fitPanel();});
 
 // 出现时短暂"弹出"以示提醒；思考仅在新任务开始时弹出。
 const BURST={thinking:1700,waiting:3600,completed:3000,error:3800,paused:2200,offline:2600};
@@ -20,6 +24,7 @@ new ResizeObserver(announceBounds).observe(island);
 // 形变期间持续上报可点击区域，保证透明区域始终穿透。
 const trackTransition=(ms=950)=>{
   cancelAnimationFrame(boundsFrame);
+  if(!motionOn()){announceBounds();return;}
   const until=performance.now()+ms;
   const tick=()=>{announceBounds();if(performance.now()<until)boundsFrame=requestAnimationFrame(tick);};
   tick();
@@ -42,7 +47,7 @@ function fitPanel(){island.style.height=expanded?`${Math.min(innerHeight-24,$('p
 
 function expand(value){
   expanded=value;peek=false;clearTimeout(peekTimer);clearTimeout(hoverTimer);
-  if(!value)hoverOpened=false;
+  if(!value){hoverOpened=false;disarm();}
   island.dataset.expanded=String(value);
   $('capsule').setAttribute('aria-expanded',String(value));
   $('capsule').setAttribute('aria-label',value?'收起 DeepSeek 灵动岛':'展开 DeepSeek 灵动岛');
@@ -83,11 +88,27 @@ function dismiss(){
 const offBlur=bridge.onBlur?.(dismiss);
 document.addEventListener('contextmenu',e=>{e.preventDefault();bridge.menu();});
 // 停止任务需要点两次：第一次变红确认，3 秒内再点才真正停止。
-function disarm(){clearTimeout(armTimer);$('stop').dataset.armed='false';$('stop-label').textContent='停止任务';}
+function disarm(){
+  clearTimeout(armTimer);armed=null;
+  $('stop').dataset.armed='false';$('stop-label').textContent='停止任务';
+}
+function sameTurn(a){
+  return armed && armed.sessionId===a.sessionId && armed.turnId===a.turnId && performance.now()<armed.until;
+}
 $('stop').addEventListener('click',()=>{
-  if($('stop').dataset.armed!=='true'){$('stop').dataset.armed='true';$('stop-label').textContent='确认停止';armTimer=setTimeout(disarm,3000);return;}
-  disarm();bridge.stop(current.activity.sessionId);
+  const a=current.activity;
+  if(!expanded||$('stop').hidden||!a.stoppable||!a.turnId||!a.sessionId)return;
+  if(!sameTurn(a)){
+    disarm();
+    armed={sessionId:a.sessionId,turnId:a.turnId,until:performance.now()+3000};
+    $('stop').dataset.armed='true';$('stop-label').textContent='确认停止';
+    armTimer=setTimeout(disarm,3000);return;
+  }
+  const {sessionId,turnId}=armed;
+  disarm();bridge.stop(sessionId,turnId);
 });
+window.addEventListener('blur',disarm);
+document.addEventListener('visibilitychange',()=>{disarm();renderApprove();});
 $('more').addEventListener('click',()=>bridge.menu());
 $('open-harness').addEventListener('click',()=>bridge.open());
 $('stats').addEventListener('click',()=>bridge.stats?.());
@@ -112,21 +133,26 @@ const TINT={thinking:'#6a86ff',streaming:'#4f8dff',tools:'#7a7cff',waiting:'#f5b
 function li(cls,parts){const el=document.createElement('li');el.className='row';for(const [c,text,style] of parts){const span=document.createElement('span');span.className=c;if(text)span.textContent=text;if(style)span.setAttribute('style',style);el.append(span);}if(cls)el.style.setProperty('--c',cls);return el;}
 
 // 提问卡：在灵动岛里直接回答 Agent 的问题（单选、多选、自己输入、跳过，多题逐个回答）。
-function askOf(){return current.prefs?.questions!==false?(current.activity?.questions||[])[0]:undefined;}
+function askOf(){return current.prefs?.details!==false&&current.prefs?.questions!==false?(current.activity?.questions||[])[0]:undefined;}
 function draftFor(q){
   if(!drafts.has(q.callId))drafts.set(q.callId,{index:0,sending:false,answers:Object.fromEntries(q.questions.map(x=>[x.id,{selected:[],custom:''}]))});
   return drafts.get(q.callId);
 }
 function renderAsk(){
   const q=askOf();$('ask').hidden=!q;
-  if(!q)return false;
+  if(!q){
+    $('ask-question').textContent=$('ask-title').textContent=$('ask-status').textContent=$('ask-custom').value='';
+    $('ask-options').replaceChildren();delete $('ask-options').dataset.key;
+    return false;
+  }
   const d=draftFor(q),item=q.questions[Math.min(d.index,q.questions.length-1)],ans=d.answers[item.id],last=d.index>=q.questions.length-1;
   const details=current.prefs?.details!==false;
   $('ask-title').textContent=(item.header||'Agent 在问你')+(details&&q.title?` · ${q.title}`:'');
-  $('ask-step').textContent=q.questions.length>1?`${d.index+1}/${q.questions.length}`:'';
+  $('ask-step').textContent=[item.options.length?`${item.options.length} 个选项`:'',q.questions.length>1?`${d.index+1}/${q.questions.length}`:''].filter(Boolean).join(' · ');
   $('ask-question').textContent=item.question;
   const key=`${q.callId}:${d.index}`;
   if($('ask-options').dataset.key!==key){
+    $('ask-body').scrollTop=0;
     $('ask-options').dataset.key=key;
     $('ask-options').replaceChildren(...item.options.map((o,i)=>{
       const b=document.createElement('button');b.type='button';b.className='ask-opt'+(item.multiSelect?' multi':'');b.dataset.label=o.label;b.style.animationDelay=`${i*35}ms`;
@@ -143,7 +169,8 @@ function renderAsk(){
   for(const b of $('ask-options').children)b.setAttribute('aria-pressed',String(ans.selected.includes(b.dataset.label)));
   $('ask-next').textContent=last?'提交':'下一题';
   $('ask-next').disabled=d.sending||(!ans.selected.length&&!ans.custom.trim());
-  $('ask-skip').disabled=d.sending;
+  $('ask-skip').disabled=$('ask-back').disabled=d.sending;
+  $('ask-back').hidden=d.index===0;
   const st=$('ask-status');
   st.className='ask-status'+(d.sending?'':result&&!result.ok&&result.at>(d.sentAt||0)?' err':'');
   st.textContent=d.sending?(result?.ok?'已回答':'正在提交…'):result&&!result.ok&&result.at>(d.sentAt||0)?result.reason:'';
@@ -166,84 +193,62 @@ function advance(){
   renderAsk();
 }
 $('ask').addEventListener('submit',e=>{e.preventDefault();if(!$('ask-next').disabled)advance();});
+$('ask-back').addEventListener('click',()=>{
+  const c=currentAsk();
+  if(!c||c.d.sending||!c.d.index)return;
+  c.d.index--;renderAsk();fitPanel();
+});
 $('ask-skip').addEventListener('click',()=>{const c=currentAsk();if(!c)return;c.ans.selected=[];c.ans.custom='';$('ask-custom').value='';advance();});
 
 // 审批卡：在灵动岛里允许一次或拒绝工具调用；出现后短暂锁定按钮，防止误点。
-function approvalOf(){return current.prefs?.approvals!==false?(current.activity?.approvals||[])[0]:undefined;}
+function approvalOf(){return current.prefs?.details!==false&&current.prefs?.approvals!==false?(current.activity?.approvals||[])[0]:undefined;}
 function renderApprove(){
-  const a=approvalOf();$('approve').hidden=!a;
-  if(!a)return false;
-  if(!seenApproval.has(a.id))seenApproval.set(a.id,Date.now());
-  const details=current.prefs?.details!==false,count=(current.activity.approvals||[]).length;
-  $('approve-title').textContent=`${toolLabel(a.toolName)} 需要你批准`+(details&&a.title?` · ${a.title}`:'');
-  $('approve-count').textContent=count>1?`还有 ${count-1} 个`:'';
+  const a=approvalOf();
+  $('approve').hidden=!a;
+  clearTimeout(approvalTimer);
+  const visible=a&&expanded&&current.visible!==false&&current.prefs?.enabled!==false&&!document.hidden;
+  if(!visible)visibleApproval=null;
+  if(!a){
+    for(const id of ['approve-title','approve-reason','approve-label','approve-text','approve-status'])$(id).textContent='';
+    return false;
+  }
+  if(visible&&visibleApproval?.id!==a.id){
+    visibleApproval={id:a.id,unlock:performance.now()+600};
+    $('approve-body').scrollTop=0;
+  }
+  const count=current.activity.approvals.length;
+  $('approve-title').textContent=toolLabel(a.toolName)+' 需要你批准'+(a.title?' · '+a.title:'');
+  $('approve-count').textContent=count>1?'还有 '+(count-1)+' 个':'';
   $('approve-reason').textContent=a.reason||'Agent 想执行一个需要授权的操作。';
-  const detail=details?a.detail:null;
+  const detail=a.detail, complete=!!detail?.text&&!detail.incomplete;
   $('approve-detail').hidden=!detail;
-  if(detail){$('approve-label').textContent=detail.label;$('approve-text').textContent=detail.text;$('approve-text').classList.toggle('plain',!detail.mono);}
-  const sent=sentApproval.get(a.id),result=current.approvalResults?.[a.id],failed=result&&!result.ok&&result.at>(sent||0);
+  $('approve-label').textContent=detail?detail.label+(complete?'':'（仅显示部分内容）'):'';
+  $('approve-text').textContent=detail?.text||'';
+  $('approve-text').classList.toggle('plain',!detail?.mono);
+  const sent=sentApproval.get(a.id),result=current.approvalResults?.[a.id],failed=result&&!result.ok&&result.at>=(sent||0);
   if(failed)sentApproval.delete(a.id);
-  const sending=sentApproval.has(a.id),locked=Date.now()-seenApproval.get(a.id)<600;
-  $('approve-allow').disabled=$('approve-reject').disabled=sending||locked;
-  if(locked)setTimeout(renderApprove,620-(Date.now()-seenApproval.get(a.id)));
+  const sending=sentApproval.has(a.id),remaining=visible?visibleApproval.unlock-performance.now():0;
+  const locked=sending||!visible||remaining>0;
+  $('approve-reject').disabled=locked;
+  $('approve-allow').disabled=locked||!complete;
+  if(remaining>0)approvalTimer=setTimeout(renderApprove,Math.ceil(remaining)+1);
   const st=$('approve-status');st.className='ask-status'+(failed?' err':'');
-  st.textContent=sending?'正在提交…':failed?result.reason:'持久授权请在 Harness 中设置';
+  st.textContent=sending?'正在提交…':failed?result.reason:!complete?'详情不全，请在 Harness 核对':'持久授权请在 Harness 中设置';
   return true;
 }
-function decide(outcome){const a=approvalOf();if(!a||sentApproval.has(a.id)||$('approve-allow').disabled)return;sentApproval.set(a.id,Date.now());bridge.approve(a.id,outcome);renderApprove();}
+function decide(outcome){
+  const a=approvalOf(),button=outcome==='rejected'?$('approve-reject'):$('approve-allow');
+  if(!a||a.id!==visibleApproval?.id||sentApproval.has(a.id)||button.disabled)return;
+  sentApproval.set(a.id,Date.now());bridge.approve(a.id,outcome);renderApprove();
+}
 $('approve').addEventListener('submit',e=>{e.preventDefault();decide('allowed-once');});
 $('approve-reject').addEventListener('click',()=>decide('rejected'));
-
-// 继续对话：给当前（或最近一个）任务发消息，和在 Harness 输入框里发一样；任务进行中可以排队或插话。
-let chatSent=null,chatStatusTimer;
-function chatOf(){return current.prefs?.chat!==false?current.activity?.chat:null;}
-function renderChat(){
-  const c=chatOf();$('chat').hidden=!c;
-  if(!c)return false;
-  const details=current.prefs?.details!==false,running=!!c.running;
-  const onShow=current.activity?.sessionId===c.sessionId&&!['idle','offline'].includes(current.activity?.state);
-  $('chat-title').textContent=onShow?'给这个任务发消息':details&&c.title?c.title:'继续对话';
-  const text=running?`${STATES[c.state]?.label??'正在处理'}…`:details?(c.reply||''):'';
-  const box=$('chat-reply');box.classList.toggle('live',running);box.hidden=!text;
-  if(box.textContent!==text){box.textContent=text;box.scrollTop=0;}
-  $('chat-steer').hidden=!running;
-  $('chat-send').textContent=running?'排队':'发送';
-  $('chat-send').title=running?'这一轮结束后发送':'';
-  const r=chatSent&&current.chatResults?.[chatSent.id],sending=!!chatSent&&!r;
-  if(r){
-    if(r.ok&&!chatSent.done){if($('chat-input').value===chatSent.text){$('chat-input').value='';grow();}chatSent.done=Date.now();clearTimeout(chatStatusTimer);chatStatusTimer=setTimeout(()=>{if(chatSent?.done){chatSent=null;renderChat();}},4000);}
-    else if(!r.ok&&!chatSent.failed)chatSent.failed=true;
-  }
-  const empty=!$('chat-input').value.trim();
-  $('chat-input').disabled=sending;
-  $('chat-send').disabled=$('chat-steer').disabled=sending||empty;
-  const st=$('chat-status');
-  st.className='ask-status'+(r&&!r.ok?' err':r?.ok?' ok':'');
-  st.textContent=sending?'正在发送…':r?(r.ok?(r.mode==='steer'?'已插话，Agent 下一步会看到':chatSent.running?'已排队，这一轮结束后发送':'已发送'):r.reason||'发送失败'):'';
-  return true;
-}
-function grow(){const t=$('chat-input');t.style.height='auto';t.style.height=`${Math.min(96,t.scrollHeight+2)}px`;if(expanded)fitPanel();}
-function sendChat(mode){
-  const c=chatOf(),text=$('chat-input').value.trim();
-  if(!c||!text||(chatSent&&!current.chatResults?.[chatSent.id]))return;
-  const id=`${Date.now().toString(36)}-${Math.random().toString(36).slice(2,8)}`;
-  chatSent={id,text:$('chat-input').value,running:!!c.running};clearTimeout(chatStatusTimer);
-  bridge.chat(id,c.sessionId,text,mode);renderChat();
-}
-$('chat').addEventListener('submit',e=>{e.preventDefault();sendChat('queue');});
-$('chat-steer').addEventListener('click',()=>sendChat('steer'));
-$('chat-open').addEventListener('click',()=>bridge.open());
-$('chat-input').addEventListener('input',()=>{if(chatSent&&current.chatResults?.[chatSent.id]){chatSent=null;}grow();renderChat();});
-$('chat-input').addEventListener('keydown',e=>{
-  if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();if(!$('chat-send').disabled)sendChat('queue');}
-  if(e.key==='Escape')e.stopPropagation(),expand(false);
-});
 
 // 上下文占用：鲸鱼外圈按占用比例描边，70% 起变黄，90% 起变红。
 function contextOf(d){if(!d?.contextTokens||!d?.contextWindow)return null;return Math.min(100,Math.round(d.contextTokens/d.contextWindow*100));}
 function renderRing(state,d){
   const pct=['idle','offline'].includes(state)?null:contextOf(d);
-  if(pct==null){delete island.dataset.ctx;return;}
+  if(pct==null){delete island.dataset.ctx;island.style.removeProperty('--ctx-pct');$('capsule').title='';return;}
   island.dataset.ctx=pct>=90?'full':pct>=70?'warn':'ok';
   island.style.setProperty('--ctx-pct',String(Math.max(2,pct)));
   $('capsule').title=`上下文已用 ${pct}%`;
@@ -299,17 +304,25 @@ function renderPanel({activity:a,prefs={},history={},balance,preview}){
   }
   $('recent').hidden=!(idle||['completed','paused','error'].includes(state))||!recent.length;
   $('hint').hidden=!idle||preview;
-  $('stop').hidden=!a.stoppable;if(!a.stoppable)disarm();
+
   const reply=details&&state==='completed'?d.reply:'';
   $('reply').hidden=!reply;$('reply-text').textContent=reply||'';
   if(reply)$('recent').hidden=true;
   const approving=renderApprove();
-  if(approving)$('ask').hidden=true;
-  const asking=!approving&&renderAsk();
-  const chatting=renderChat();
-  if(approving||asking)for(const id of ['task','others','today','usage','recent','hint','reply','chat'])$(id).hidden=true;
-  // 对话卡里已经有最近的回复；空闲时收起柱状图和最近任务（用量窗口里都有），给输入框留出位置。
-  else if(chatting){$('reply').hidden=true;if(idle)for(const id of ['usage','recent','hint'])$(id).hidden=true;}
+  const asking=renderAsk()&&!approving;
+  $('ask').hidden=!asking;
+  $('panel-content').hidden=!details||approving||asking;
+  $('private-note').hidden=details;
+  const chatting=composer.render(current);
+  const showStop=details&&a.stoppable&&!!a.turnId&&!approving&&!asking&&(!chatting||composer.sessionId===a.sessionId);
+  $('stop').hidden=!showStop;
+  if(!showStop||!sameTurn(a)||!expanded||current.visible===false)disarm();
+  if(chatting){$('reply').hidden=true;if(idle)for(const id of ['usage','recent','hint'])$(id).hidden=true;}
+  if(!details){
+    $('plan-current').textContent=$('usage-sum').textContent='';
+    $('third-tile').title=$('capsule').title='';
+    $('usage-bars').replaceChildren();delete $('usage-bars').dataset.key;
+  }
 }
 
 // 状态切换：文字与指示器做模糊交叉淡入，异常时整体轻摇。
@@ -323,6 +336,9 @@ function choreograph(state,prev){
 
 function render(snapshot){
   if(!snapshot)return;
+  if(snapshot.prefs?.details===false){
+    snapshot={...snapshot,activity:statusOnly(snapshot.activity),history:{},balance:null};
+  }
   current=snapshot;
   const {activity:a,settings:s,preview}=snapshot;
   const state=Object.hasOwn(STATES,a.state)?a.state:'offline',copy=STATES[state];
@@ -346,7 +362,7 @@ function render(snapshot){
   renderPanel(snapshot);
 
   for(const id of drafts.keys())if(!(a.questions||[]).some(q=>q.callId===id))drafts.delete(id);
-  for(const id of [...seenApproval.keys()])if(!(a.approvals||[]).some(x=>x.id===id)){seenApproval.delete(id);sentApproval.delete(id);}
+  for(const id of sentApproval.keys())if(!(a.approvals||[]).some(x=>x.id===id))sentApproval.delete(id);
   const prompt=approval?'approval:'+approval.id:ask?'ask:'+ask.callId:'';
   if(prompt&&!seenAsk.has(prompt)){seenAsk.add(prompt);if(snapshot.prefs?.popups!==false&&!expanded){autoOpened=true;expand(true);}}
   if(!prompt&&autoOpened){autoOpened=false;if(expanded)expand(false);}
@@ -360,12 +376,15 @@ function render(snapshot){
     const fresh=state!=='thinking'||QUIET.includes(prev);
     if(BURST[state]&&fresh&&prev&&!expanded&&snapshot.prefs?.popups!==false)burst(reply?4200:BURST[state]);
   }
-  // 切到减少动效时，正在进行的过渡直接落到终点。
-  if(!motionOn())document.getAnimations().forEach(x=>{if(x instanceof CSSAnimation)return;try{x.finish();}catch{x.cancel();}});
+  if(!motionOn())document.getAnimations().forEach(x=>x.cancel());
   tick();applyShape();trackTransition();
 }
 
 const unsubscribe=bridge.subscribe(render);
-render(await bridge.initial());
+const initial=await bridge.initial();
+if(!lastState)render(initial);
+// A loaded HTML file alone does not mean that scripts and the bridge work.
+bridge.ready?.();
 const timer=setInterval(tick,1000);
-window.addEventListener('beforeunload',()=>{unsubscribe();offBlur?.();clearTimeout(chatStatusTimer);clearInterval(timer);cancelAnimationFrame(boundsFrame);clearTimeout(burstTimer);clearTimeout(peekTimer);clearTimeout(leaveTimer);clearTimeout(armTimer);clearTimeout(hoverTimer);});
+window.addEventListener('resize',()=>{fitPanel();trackTransition();});
+window.addEventListener('beforeunload',()=>{unsubscribe();offBlur?.();clearTimeout(approvalTimer);clearInterval(timer);cancelAnimationFrame(boundsFrame);clearTimeout(burstTimer);clearTimeout(peekTimer);clearTimeout(leaveTimer);clearTimeout(armTimer);clearTimeout(hoverTimer);});

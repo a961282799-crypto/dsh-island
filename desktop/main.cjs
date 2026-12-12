@@ -20,6 +20,7 @@ const DAY = 24 * 3600 * 1000;
 async function start() {
   const {normalizeSettings,windowBounds,containsPoint,POSITIONS}=await import(pathToFileURL(path.join(__dirname,'../src/geometry.js')));
   const {STATES}=await import(pathToFileURL(path.join(__dirname,'../src/state.js')));
+  const {statusOnly,aggregateStats}=await import(pathToFileURL(path.join(__dirname,'../src/privacy.js')));
   const read=(file,fallback)=>{ try { return JSON.parse(fs.readFileSync(path.join(dataDir,file),'utf8')); } catch { return fallback; } };
   const write=(file,value)=>{
     fs.mkdirSync(dataDir,{recursive:true});
@@ -29,10 +30,11 @@ async function start() {
   };
   // 本地只保存“是否隐藏”和显示器；位置、大小、动效来自 Harness 设置（预览模式下才在本地保存）。
   let settings=normalizeSettings(read('settings.json',{}));
-  let prefs={enabled:true,popups:true,details:true,balance:true,questions:true,approvals:true,chat:true,hoverExpand:true};
+  // Do not expose local history before the owner has sent its privacy settings.
+  let prefs={enabled:true,popups:true,details:demo,balance:true,questions:true,approvals:true,chat:true,hoverExpand:true};
   let balance=null;
   let answerResults={},approvalResults={},chatResults={};
-  let statsWin=null,statsRange='today';
+  let statsWin=null,statsRange='today',statsRequest=0;
   let history=Array.isArray(read('history.json',[]))?read('history.json',[]):[];
   let win, tray, ignore=true, hitbox=null, quitting=false, menuOpen=false, activity={state:'idle',activeCount:0}, demoTimer;
   const save=()=>write('settings.json',settings);
@@ -66,7 +68,11 @@ async function start() {
     };
   };
   // Harness 侧的用量账本（含历史会话补算）优先；没有时退回本地的完成记录。
-  const payload=()=>({activity,settings,prefs,answerResults,approvalResults,chatResults,balance:prefs.balance?balance:null,preview:demo,history:activity.usage??summary(),displays:screen.getAllDisplays().map((d,i)=>({id:d.id,label:d.label||`显示器 ${i+1}`}))});
+  const payload=()=>({
+    activity:prefs.details?activity:statusOnly(activity),settings,prefs,visible:visible(),preview:demo,
+    chatResults,
+    ...(prefs.details?{answerResults,approvalResults,balance:prefs.balance?balance:null,history:activity.usage??summary()}:{})
+  });
   const send=()=>{ if(win && !win.isDestroyed())win.webContents.send('island:snapshot',payload()); };
   const position=()=>{
     const display=screen.getAllDisplays().find(d=>d.id===settings.displayId)||screen.getPrimaryDisplay();
@@ -80,17 +86,32 @@ async function start() {
   const update=value=>{settings=normalizeSettings({...settings,...value});save();sync();};
   const applyPrefs=value=>{
     if(!value||typeof value!=='object')return;
+    const privacyChanged=prefs.details!==(value.details!==false);
     prefs={enabled:value.enabled!==false,popups:value.popups!==false,details:value.details!==false,balance:value.balance!==false,questions:value.questions!==false,approvals:value.approvals!==false,chat:value.chat!==false,hoverExpand:value.hoverExpand!==false};
     settings=normalizeSettings({...settings,position:value.position,scale:SIZES[value.size]??1,motion:value.reduceMotion?'reduced':'full'});
+    if(!prefs.details){
+      activity=statusOnly(activity);
+      balance=null;answerResults={};approvalResults={};
+    }
+    if(privacyChanged&&statsWin&&!statsWin.isDestroyed()){
+      statsWin.webContents.send('stats:data',{reset:true,private:!prefs.details});
+      requestStats(statsRange);
+    }
     save();sync();
   };
   const openHarness=()=>shell.openExternal('dsh://open').catch(()=>{});
   // 用量统计窗口：数据由 Harness 侧的用量账本按需计算（预览模式用示例数据）。
+  const deliverStats=(requestId,data)=>{
+    // Switching privacy, changing range or closing the window invalidates earlier replies.
+    if(requestId!==statsRequest||!statsWin||statsWin.isDestroyed())return;
+    statsWin.webContents.send('stats:data',!prefs.details&&data?aggregateStats(data):data??null);
+  };
   const requestStats=range=>{
     statsRange=['today','7d','30d'].includes(range)?range:statsRange;
-    if(demo){const data=demoStats(statsRange);setTimeout(()=>statsWin?.webContents.send('stats:data',data),120);return;}
-    if(process.send)process.send({type:'stats',range:statsRange});
-    else statsWin?.webContents.send('stats:data',null);
+    const requestId=++statsRequest;
+    if(demo){const data=demoStats(statsRange);setTimeout(()=>deliverStats(requestId,data),120);return;}
+    if(process.connected)process.send({type:'stats',range:statsRange,requestId});
+    else deliverStats(requestId,null);
   };
   const openStats=()=>{
     if(statsWin&&!statsWin.isDestroyed()){statsWin.show();statsWin.focus();requestStats(statsRange);return;}
@@ -100,7 +121,7 @@ async function start() {
     statsWin.webContents.setWindowOpenHandler(({url})=>{if(/^https:\/\/api-docs\.deepseek\.com\//.test(url))shell.openExternal(url).catch(()=>{});return {action:'deny'};});
     statsWin.webContents.on('will-navigate',event=>event.preventDefault());
     statsWin.once('ready-to-show',()=>statsWin.show());
-    statsWin.on('closed',()=>{statsWin=null;});
+    statsWin.on('closed',()=>{statsRequest++;statsWin=null;});
     statsWin.loadFile(path.join(__dirname,'stats.html'),{query:{preview:demo?'1':''}});
   };
   const menu=()=>Menu.buildFromTemplate([
@@ -122,9 +143,24 @@ async function start() {
   win.setAlwaysOnTop(true,'floating');
   win.setIgnoreMouseEvents(true,{forward:true});
   win.webContents.setWindowOpenHandler(()=>({action:'deny'}));
+  win.webContents.on('render-process-gone',()=>{if(!quitting)app.exit(1);});
+  let rendererReady=false,responsive=true,announced=false;
+  const available=()=>rendererReady&&responsive&&visible()&&win.isVisible()&&!quitting;
+  const interactive=()=>available()&&prefs.details;
+  const visibility=()=>{
+    if(!tray||!process.connected||(!announced&&!rendererReady))return;
+    process.send({type:announced?'visibility':'ready',visible:available()});
+    announced=true;
+  };
+  win.webContents.on('did-start-loading',()=>{rendererReady=false;visibility();});
+  win.on('unresponsive',()=>{responsive=false;visibility();});
+  win.on('responsive',()=>{responsive=true;visibility();});
+  win.on('show',visibility);
+  win.on('hide',visibility);
   win.webContents.on('will-navigate',event=>event.preventDefault());
   const trusted=event=>event.sender===win.webContents && event.senderFrame===win.webContents.mainFrame;
   ipcMain.handle('island:initial',event=>trusted(event)?payload():null);
+  ipcMain.on('island:ready',event=>{if(trusted(event)){rendererReady=true;visibility();}});
   ipcMain.on('island:settings',(event,value)=>{if(trusted(event)&&value&&typeof value==='object'&&demo)update(value);});
   ipcMain.on('island:bounds',(event,rect)=>{
     if(!trusted(event)||!rect||!['x','y','width','height'].every(k=>Number.isFinite(rect[k])))return;
@@ -141,32 +177,38 @@ async function start() {
   ipcMain.on('island:hide',event=>{if(trusted(event))hide();});
   ipcMain.on('island:answer',(event,callId,answers)=>{
     if(!trusted(event)||typeof callId!=='string'||!Array.isArray(answers)||answers.length>8)return;
-    if(!(activity.questions||[]).some(q=>q.callId===callId))return;
+    if(!interactive()||!prefs.questions||activity.questions?.[0]?.callId!==callId)return;
     const clean=answers.map(a=>({id:String(a?.id??''),selected:Array.isArray(a?.selected)?a.selected.filter(x=>typeof x==='string').slice(0,8):[],...(typeof a?.custom==='string'&&a.custom.trim()?{custom:a.custom.slice(0,4000)}:{})}));
     if(demo){answerResults={[callId]:{ok:true,at:Date.now()}};send();setTimeout(()=>setDemoState('thinking'),700);return;}
     if(process.send)process.send({type:'answer',callId,answers:clean});
   });
-  // 在灵动岛里发消息：只发给 Harness 告诉我们的那个对话，内容交给 Harness 的会话控制器处理。
+  // Only the current conversation and the other top-level targets in this snapshot are eligible.
   ipcMain.on('island:chat',(event,id,sessionId,text,mode)=>{
-    if(!trusted(event)||typeof id!=='string'||id.length>80||typeof sessionId!=='string'||typeof text!=='string'||!text.trim()||text.length>8000)return;
-    if(!prefs.chat||activity.chat?.sessionId!==sessionId)return;
+    if(!trusted(event)||typeof id!=='string'||id.length>80)return;
+    const reject=reason=>{chatResults={...chatResults,[id]:{ok:false,reason,at:Date.now()}};send();};
+    if(typeof sessionId!=='string'||typeof text!=='string'||!text.trim()||text.length>8000)return reject('消息内容无效');
+    if(!interactive()||!prefs.chat)return reject('当前无法发送，请检查显示设置');
+    if(activity.chat?.sessionId!==sessionId&&!activity.chat?.alternatives?.some(c=>c.sessionId===sessionId))return reject('目标已切换，草稿已保留');
     const how=mode==='steer'?'steer':'queue';
-    if(demo){chatResults={[id]:{ok:true,mode:how,at:Date.now()}};send();setTimeout(()=>setDemoState('thinking'),600);return;}
-    if(process.send)process.send({type:'chat',id,sessionId,text,mode:how});
+    if(demo){chatResults={...chatResults,[id]:{ok:true,mode:how,at:Date.now()}};send();setTimeout(()=>setDemoState('thinking'),600);return;}
+    if(!process.connected)return reject('Harness 连接已断开');
+    process.send({type:'chat',id,sessionId,text,mode:how},err=>{if(err)reject('发送状态未知，请到 Harness 核对');});
   });
   ipcMain.on('island:panel',event=>{if(trusted(event)&&process.send)process.send({type:'panel-open'});});
   ipcMain.on('island:stats',event=>{if(trusted(event))openStats();});
   ipcMain.on('stats:request',(event,range)=>{if(statsWin&&event.sender===statsWin.webContents&&event.senderFrame===statsWin.webContents.mainFrame)requestStats(range);});
   ipcMain.on('island:approve',(event,id,outcome)=>{
     if(!trusted(event)||typeof id!=='string'||!['allowed-once','rejected'].includes(outcome))return;
-    if(!(activity.approvals||[]).some(a=>a.id===id))return;
+    const first=activity.approvals?.[0];
+    if(!interactive()||!prefs.approvals||first?.id!==id)return;
+    if(outcome==='allowed-once'&&(!first.detail?.text||first.detail.incomplete))return;
     if(demo){approvalResults={[id]:{ok:true,at:Date.now()}};activity={...activity,approvals:activity.approvals.filter(a=>a.id!==id)};send();return;}
     if(process.send)process.send({type:'approve',id,outcome});
   });
-  ipcMain.on('island:stop',(event,sessionId)=>{
-    if(!trusted(event)||typeof sessionId!=='string'||sessionId!==activity.sessionId||!activity.stoppable)return;
+  ipcMain.on('island:stop',(event,sessionId,turnId)=>{
+    if(!trusted(event)||!interactive()||typeof sessionId!=='string'||sessionId!==activity.sessionId||!activity.stoppable||!turnId||turnId!==activity.turnId)return;
     if(demo){setDemoState('paused');return;}
-    if(process.send)process.send({type:'stop',sessionId});
+    if(process.send)process.send({type:'stop',sessionId,turnId});
   });
   ipcMain.on('island:preview',(event,state)=>{
     if(!demo||!trusted(event)||!Object.hasOwn(STATES,state))return;
@@ -177,7 +219,7 @@ async function start() {
     const done=['idle','completed','paused','error','offline'].includes(state);
     const busy=!done;
     activity={state,title:'重构登录模块并补齐测试',sessionId:'preview',activeCount:busy?2:0,started:Date.now()-192000,ended:done?Date.now():0,
-      tool:state==='tools'?'str_replace_editor':'',stoppable:busy&&state!=='offline',
+      tool:state==='tools'?'str_replace_editor':'',stoppable:busy&&state!=='offline',turnId:1,
       detail:state==='idle'?null:{plan:{total:7,done:state==='completed'?7:4,current:state==='completed'?'':'补齐登录失败场景的单元测试'},trail:['read','grep','str_replace_editor','bash'],toolCount:23,model:'deepseek-v4-pro',contextTokens:state==='compacting'?968000:412000,contextWindow:1048576,outputTokens:8210,cacheRate:94,...(state==='completed'?{reply:'登录模块已拆成 3 个文件，新增 14 个单元测试全部通过。验证码过期场景需要后端配合，我在 TODO 里留了说明。'}:{})},
       sessions:busy?[{id:'preview',title:'重构登录模块并补齐测试',state,started:Date.now()-192000},{id:'p2',title:'整理周报数据',state:'streaming',started:Date.now()-41000}]:[],
       questions:state==='waiting'?[{callId:'demo-ask',sessionId:'preview',state:'open',title:'重构登录模块并补齐测试',questions:[
@@ -219,9 +261,9 @@ async function start() {
     if(message?.type==='answer-result'&&typeof message.callId==='string'){answerResults={...Object.fromEntries(Object.entries(answerResults).filter(([,r])=>Date.now()-r.at<300000)),[message.callId]:{ok:!!message.ok,reason:String(message.reason||'').slice(0,80),at:Date.now()}};send();}
     if(message?.type==='chat-result'&&typeof message.id==='string'){chatResults={...Object.fromEntries(Object.entries(chatResults).filter(([,r])=>Date.now()-r.at<300000)),[message.id]:{ok:!!message.ok,mode:message.mode,reason:String(message.reason||'').slice(0,80),at:Date.now()}};send();}
     if(message?.type==='approval-result'&&typeof message.id==='string'){approvalResults={...Object.fromEntries(Object.entries(approvalResults).filter(([,r])=>Date.now()-r.at<300000)),[message.id]:{ok:!!message.ok,reason:String(message.reason||'').slice(0,80),at:Date.now()}};send();}
-    if(message?.type==='stats'&&statsWin&&!statsWin.isDestroyed())statsWin.webContents.send('stats:data',message.data??null);
-    if(message?.type==='balance'){balance=message.data&&Array.isArray(message.data.wallets)?message.data:null;send();}
-    if(message?.type==='activity'&&Object.hasOwn(STATES,message.data?.state)){activity=message.data;remember(activity.finished);send();}
+    if(message?.type==='stats')deliverStats(message.requestId,message.data);
+    if(message?.type==='balance'){balance=prefs.details&&prefs.balance&&Array.isArray(message.data?.wallets)?message.data:null;send();}
+    if(message?.type==='activity'&&Object.hasOwn(STATES,message.data?.state)){activity=prefs.details?message.data:statusOnly(message.data);remember(activity.finished);send();}
   });
   // Losing the owning Harness process cannot leave an orphan overlay behind.
   if(process.send) process.on('disconnect',()=>app.quit());
@@ -245,7 +287,7 @@ async function start() {
   win.on('blur',blurred);
   win.on('close',event=>{if(!quitting){event.preventDefault();hide();}});
   app.on('before-quit',()=>{quitting=true;statsWin?.destroy();clearInterval(cursorTimer);clearInterval(demoTimer);tray?.destroy();});
-  if(process.send) process.send({type:'ready'});
+  visibility();
   if(demo && process.argv.includes('--cycle'))playDemo();
   if(process.argv.includes('--stats'))openStats();
 }

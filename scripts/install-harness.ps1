@@ -1,10 +1,12 @@
 ﻿param(
-  [string]$HarnessExe = ''
+  [string]$HarnessExe = '',
+  [string]$DshCommand = '',
+  [switch]$CheckOnly
 )
 # 一键安装到本机 DeepSeek Harness：兼容检查 → 关闭 Harness（先询问）→ 安装当前版本 → 重新打开。
 # 三个插件共用同一份脚本，插件名、版本和安装包都从本插件的 package.json 读取。
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework
+if (-not $CheckOnly) { Add-Type -AssemblyName PresentationFramework }
 
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $pkg = Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -36,33 +38,40 @@ try {
   if (-not $HarnessExe) { $HarnessExe = Find-HarnessExe }
   if (-not $HarnessExe -or -not (Test-Path -LiteralPath $HarnessExe)) { throw "找不到 DeepSeek Harness 的安装位置。`n请先打开一次 Harness 再双击安装。" }
   $harnessDir = Split-Path -Parent $HarnessExe
-  $dsh = Join-Path $harnessDir 'resources\runtime\cli\bin\dsh.cmd'
+  $dsh = if ($DshCommand) { $DshCommand } else { Join-Path $harnessDir 'resources\runtime\cli\bin\dsh.cmd' }
   if (-not (Test-Path -LiteralPath $dsh)) { throw "找不到 Harness 随附的命令行工具：`n$dsh" }
+
+  # 与宿主共用兼容性判断，包含预发布版本。只读检查在打包和关闭窗口之前完成。
+  $previousMode = $env:ELECTRON_RUN_AS_NODE
+  try {
+    $env:ELECTRON_RUN_AS_NODE = '1'
+    $out = & $HarnessExe (Join-Path $PSScriptRoot 'compatibility.cjs') | Out-String
+    if ($LASTEXITCODE -ne 0 -or -not $out) { throw '无法运行 Harness 兼容性检查。请从 Harness 的插件页面安装。' }
+    $check = $out | ConvertFrom-Json
+  } finally {
+    $env:ELECTRON_RUN_AS_NODE = $previousMode
+  }
+  $hostVersion = $check.version
+  if (-not $hostVersion -or $check.compatible -ne $true) {
+    throw "Harness $hostVersion 与 $($pkg.name) $($pkg.version) 不兼容。需要的版本范围为 $want。未执行安装。"
+  }
+  if ($CheckOnly) {
+    Write-Output "PASS $($pkg.name) $($pkg.version) / Harness $hostVersion ($want)"
+    return
+  }
 
   # 安装包：artifacts\<包名>-<版本>.tgz；没有就现场打包。
   $archiveName = $pkg.name.TrimStart('@').Replace('/', '-')
   $archive = Join-Path $root "artifacts\$archiveName-$($pkg.version).tgz"
   if (-not (Test-Path -LiteralPath $archive)) {
-    if (-not (Get-Command npm -ErrorAction SilentlyContinue)) { throw "找不到安装包：$archive`n请安装 Node.js 后重试，或在 Harness 的「插件 › 添加插件」中输入 $($pkg.name) 安装。" }
+    if (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue)) { throw "找不到安装包：$archive`n请安装 Node.js 后重试，或在 Harness 的「插件 › 添加插件」中输入 $($pkg.name) 安装。" }
     New-Item -ItemType Directory -Force -Path (Join-Path $root 'artifacts') | Out-Null
     Push-Location $root
     $ErrorActionPreference = 'Continue'
     try {
-      if ($pkg.scripts.'pack:plugin') { & npm run pack:plugin 2>&1 | Out-Null } else { & npm pack --pack-destination artifacts 2>&1 | Out-Null }
+      if ($pkg.scripts.'pack:plugin') { & npm.cmd run pack:plugin 2>&1 | Out-Null } else { & npm.cmd pack --pack-destination artifacts --ignore-scripts 2>&1 | Out-Null }
     } finally { Pop-Location; $ErrorActionPreference = 'Stop' }
     if (-not (Test-Path -LiteralPath $archive)) { throw "打包失败，找不到：$archive" }
-  }
-
-  # Harness 随附的 dsh.cmd 报出它的版本号；@deepseek-ai/dsh 和所有 dsh-* 声明都必须与之一致，和 Harness 加载插件时的规则相同。
-  $ErrorActionPreference = 'Continue'
-  $verOut = (& $dsh --version 2>&1 | ForEach-Object { "$_" }) -join ' '
-  $ErrorActionPreference = 'Stop'
-  $hostVersion = ([regex]::Match($verOut, '\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?')).Value
-  if (-not $hostVersion) { throw "读不到 Harness 的版本号，没有做任何改动。`n`n$verOut" }
-  $unmet = @()
-  if ($pkg.peerDependencies) { $unmet = @($pkg.peerDependencies.PSObject.Properties | Where-Object { ($_.Name -eq '@deepseek-ai/dsh' -or $_.Name -like '@deepseek-ai/dsh-*') -and $_.Value -ne $hostVersion }) }
-  if ($unmet.Count) {
-    throw "你的 Harness 是 $hostVersion，这个版本的 $($info.Title)（$($pkg.version)）适配的是 $want。`n`n请先把 Harness 升级到 $want 再安装。没有做任何改动。"
   }
 
   $running = Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue
@@ -82,15 +91,9 @@ try {
   foreach ($old in @($info.Replaces) | Where-Object { $_ }) {
     & $dsh plugin --profile desktop remove $old 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
   }
-  # 原地升级，保留原来的设置；万一失败，再移除旧版重装一次。
+  # 只尝试原地升级。失败时保留旧版和用户配置，不自动执行卸载。
   & $dsh plugin --profile desktop add $archive 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
   $code = $LASTEXITCODE
-  if ($code -ne 0) {
-    "-- 直接升级失败，移除旧版后重装" | Out-File -LiteralPath $log -Append -Encoding UTF8
-    & $dsh plugin --profile desktop remove $pkg.name 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
-    & $dsh plugin --profile desktop add $archive 2>&1 | Out-File -LiteralPath $log -Append -Encoding UTF8
-    $code = $LASTEXITCODE
-  }
   $ErrorActionPreference = 'Stop'
   Start-Process -FilePath $HarnessExe
   if ($code -ne 0) {
@@ -99,5 +102,6 @@ try {
   }
   Say "已安装 $($info.Title) $($pkg.version)。`nHarness 正在重新打开。`n`n$($info.Hint)"
 } catch {
+  if ($CheckOnly) { throw }
   Say $_.Exception.Message 'Error'
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {ActivityStore} from '../src/state.js';
 import {islandSnapshot,stopSession,readBalance} from '../src/host.js';
+import {aggregateStats} from '../src/privacy.js';
 import {Config,readPrefs,DEFAULT_PREFS} from '../src/settings.js';
 
 const agent=(id,status='running')=>{const a={session:{id},status,cancels:[],cancel(...args){a.cancels.push(args);}};return a;};
@@ -40,10 +41,48 @@ test('sub-agent sessions stay hidden unless they need the user, and only top-lev
   s.event('sub',{type:'approval/asked',data:{id:'p'}});
   snap=islandSnapshot(ctx,s,known);
   assert.equal(snap.sessionId,'sub');assert.equal(snap.state,'waiting');assert.equal(snap.stoppable,false,'a sub-agent is stopped through its parent');
-  assert.equal(stopSession(ctx,'sub'),false);assert.equal(sub.cancels.length,0);
-  assert.equal(stopSession(ctx,'missing'),false);
-  assert.equal(stopSession(ctx,'root'),true);
+  assert.equal(stopSession(ctx,'sub',snap.turnId,s),false);assert.equal(sub.cancels.length,0);
+  assert.equal(stopSession(ctx,'missing',snap.turnId,s),false);
+  assert.equal(stopSession(ctx,'root',s.entry('root').turnId,s),true);
   assert.deepEqual(root.cancels,[[{kind:'user'},{keepInbox:true}]]);
+});
+
+test('stop rejects stale turns, cross-session tokens, missing tokens and inactive agents',()=>{
+  const a=agent('a'),b=agent('b'),ctx=fakeCtx([a,b]),s=new ActivityStore(()=>100);
+  s.event('a',{type:'turn/start'});const old=s.entry('a').turnId;
+  s.event('b',{type:'turn/start'});
+  assert.equal(stopSession(ctx,'b',old,s),false);
+  assert.equal(stopSession(ctx,'a',undefined,s),false);
+  s.event('a',{type:'turn/end',data:{reason:{kind:'completed'}}});
+  assert.equal(stopSession(ctx,'a',old,s),false);
+  s.event('a',{type:'turn/start'});
+  assert.equal(stopSession(ctx,'a',old,s),false,'two starts may share a clock tick');
+  a.status='idle';
+  assert.equal(stopSession(ctx,'a',s.entry('a').turnId,s),false);
+  assert.deepEqual([a.cancels,b.cancels],[[],[]]);
+  a.status='running';
+  assert.equal(stopSession(ctx,'a',s.entry('a').turnId,s),true);
+});
+
+test('status-only mode removes content from live, completed, question, approval and statistics payloads',()=>{
+  const root=agent('private-id'),ctx=fakeCtx([root]),s=new ActivityStore();
+  const event=(type,data)=>s.event('private-id',{type,data});
+  event('session/title',{title:'private title'});event('turn/start');
+  event('todo/write',{todos:[{content:'private plan',status:'in_progress'}]});
+  event('tool/call',{name:'private tool',callId:'a'});
+  event('assistant/message',{message:{content:[{type:'text',text:'private reply'}]}});
+  event('turn/end',{reason:{kind:'completed'}});
+  const secret={list:()=>[{reason:'private reason',questions:['private question'],detail:'private command'}]};
+  const props={approvals:secret,usage:{recent:[{title:'private recent'}]},prefs:{details:false}};
+  const hidden=islandSnapshot(ctx,s,new Set(),secret,props);
+  assert.equal(hidden.state,'completed');
+  assert.doesNotMatch(JSON.stringify(hidden),/private/);
+  props.prefs.details=true;
+  assert.equal(islandSnapshot(ctx,s,new Set(),secret,props).detail.reply,'private reply');
+  const full={sessions:[{title:'private title'}],models:[{model:'private model'}],totals:{tokens:100}};
+  const stats=aggregateStats(full);
+  assert.equal(stats.totals.tokens,100);assert.deepEqual(stats.sessions,[]);assert.deepEqual(stats.models,[]);
+  assert.equal(full.sessions.length,1);
 });
 
 test('a finished task cannot be stopped',()=>{

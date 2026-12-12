@@ -12,6 +12,7 @@ import { QuestionDesk } from './questions.js';
 import { ApprovalDesk } from './approvals.js';
 import { UsageLedger } from './usage.js';
 import { ChatDesk } from './chat.js';
+import { statusOnly, aggregateStats } from './privacy.js';
 
 export { Config };
 export const name = 'dsh-island';
@@ -39,9 +40,11 @@ export function attachActivity(ctx, store, publish) {
 }
 
 /** Stop the running turn of one top-level task, exactly like Harness's own Stop button. */
-export function stopSession(ctx, sessionId) {
+export function stopSession(ctx, sessionId, turnId, store) {
+  const target = store?.sessions.get(sessionId);
+  if (!turnId || target?.turnId !== turnId || target.ended || ['completed','paused','error','idle','offline'].includes(target.state)) return false;
   const agent = typeof sessionId === 'string' ? ctx.agents.get?.(sessionId) : undefined;
-  if (!agent || !rootsOf(ctx).includes(agent) || typeof agent.cancel !== 'function') return false;
+  if (agent?.status !== 'running' || !rootsOf(ctx).includes(agent) || typeof agent.cancel !== 'function') return false;
   agent.cancel({ kind: 'user' }, { keepInbox: true });
   return true;
 }
@@ -60,20 +63,23 @@ export function islandSnapshot(ctx, store, known, desk, extra = {}) {
   const roots = rootsOf(ctx);
   for (const agent of roots) if (agent?.session?.id) known.add(agent.session.id);
   const data = store.snapshot(id => known.size === 0 || known.has(id));
+  if (extra.prefs?.details === false) {
+    extra.chat?.targets.clear();
+    return statusOnly(data);
+  }
   const title = id => store.sessions.get(id)?.title ?? '';
   data.questions = desk ? desk.list(roots).map(q => ({ ...q, title: title(q.sessionId) })) : [];
   data.approvals = extra.approvals ? extra.approvals.list().map(a => ({ ...a, title: title(a.sessionId) })) : [];
-  data.stoppable = Boolean(data.sessionId && !['completed','paused','error','idle'].includes(data.state) && roots.some(a => a?.session?.id === data.sessionId));
+  data.stoppable = Boolean(data.turnId && !data.ended && !['completed','paused','error','idle','offline'].includes(data.state) &&
+    roots.some(a => a?.session?.id === data.sessionId && a.status === 'running'));
   if (data.detail) {
     const view = contextFromProjection(ctx, data.sessionId);
     if (view?.contextWindow) data.detail.contextWindow = view.contextWindow;
     if (Number.isFinite(view?.projectedTokens) || Number.isFinite(view?.pressureTokens)) data.detail.contextTokens = view.projectedTokens ?? view.pressureTokens;
-    if (extra.prefs && extra.prefs.details === false) data.detail.reply = '';
   }
   if (extra.usage) data.usage = extra.usage;
   // 继续对话的目标：当前显示的任务，或最近一个顶层任务（不会是子智能体）。
-  const chat = extra.chat?.target(store, known, data.sessionId);
-  data.chat = chat ? (extra.prefs?.details === false ? { ...chat, title: '', reply: '' } : chat) : null;
+  data.chat = extra.chat?.target(store, known, data.sessionId, data.sessions) ?? null;
   return data;
 }
 
@@ -110,13 +116,20 @@ export function apply(ctx, config = {}) {
     const env={...process.env}; delete env.ELECTRON_RUN_AS_NODE;
     const dataDir = read('dataDir') || join(env.DSH_HOME || join(homedir(),'.dsh'),'dsh-island');
     const desk = new QuestionDesk(ctx, () => publish());
-    desk.enabled = prefs.questions;
-    const offDesk = desk.attach();
     const approvals = new ApprovalDesk(ctx, () => publish());
-    approvals.enabled = prefs.approvals;
-    const offApprovals = approvals.attach();
     const chat = new ChatDesk(ctx);
-    chat.enabled = prefs.chat;
+    // Do not become the sole answerer before a visible renderer is available.
+    let visible = false, ready = false;
+    const interactive = () => ready && visible && prefs.enabled && prefs.details && !stopped;
+    const syncDesks = () => {
+      const active = interactive();
+      desk.enabled = active && prefs.questions;
+      approvals.enabled = active && prefs.approvals;
+      chat.enabled = active && prefs.chat;
+      if (!chat.enabled) chat.targets.clear();
+    };
+    syncDesks();
+    const offDesk = desk.attach(), offApprovals = approvals.attach();
     // 用量账本：实时事件 + 历史会话补算（通过 Harness 的 sessionQuery，读一次即缓存）。
     const ledger = new UsageLedger({ file: join(dataDir, 'usage.json') }).load();
     const offLedger = ctx.on('session/event', (session, event) => ledger.ingest(session?.id, event), { global: true });
@@ -132,32 +145,37 @@ export function apply(ctx, config = {}) {
     const message = value => { if (!stopped && child?.connected) child.send(value, () => {}); };
     const send = () => {
       pending = undefined;
-      if (stopped || !child?.connected) return;
+      if (stopped || !ready || !child?.connected) return;
       const data=islandSnapshot(ctx,store,known,desk,{approvals,chat,prefs,usage:usageNow()}), encoded=JSON.stringify(data);
       if(encoded===last)return;
       last=encoded;
       child.send({type:'activity',data}, error=>{ if(error) last=''; });
     };
-    const publish = () => { if(!pending) pending=setTimeout(send,80); };
+    const publish = () => { if(!stopped && !pending) pending=setTimeout(send,80); };
     const detach=attachActivity(ctx,store,publish);
     // Settings edited in Harness arrive as volatile updates; forward them without restarting the window.
     let balanceAt = 0, balanceBusy = false;
     const refreshBalance = async (force = false) => {
-      if (!prefs.balance) { message({ type: 'balance', data: null }); return; }
+      if (!prefs.balance || !prefs.details) { message({ type: 'balance', data: null }); return; }
       if (balanceBusy || (!force && Date.now() - balanceAt < 60000)) return;
       balanceBusy = true;
-      try { const data = await readBalance(account); balanceAt = Date.now(); message({ type: 'balance', data }); }
+      try { const data = await readBalance(account); balanceAt = Date.now(); if (prefs.balance && prefs.details) message({ type: 'balance', data }); }
       catch { balanceAt = Date.now(); }
       finally { balanceBusy = false; }
     };
     const offSettings = ctx.on?.('loader/volatile-update', () => {
       const next = readPrefs(config);
-      if (next.enabled && !prefs.enabled) message({ type: 'show' });
-      const balanceChanged = next.balance !== prefs.balance;
-      prefs = next; desk.enabled = prefs.questions; approvals.enabled = prefs.approvals; chat.enabled = prefs.chat; message({ type: 'prefs', data: prefs }); publish();
+      const reshow = next.enabled && !prefs.enabled;
+      const balanceChanged = next.balance !== prefs.balance || next.details !== prefs.details;
+      prefs = next;
+      syncDesks();
+      message({ type: 'prefs', data: prefs });
+      if (reshow) message({ type: 'show' });
+      clearTimeout(pending);
+      send();
       if (balanceChanged) refreshBalance(true);
       // 设置页改动也是“再试一次”的入口：用户刚装好运行环境时不必重启 Harness。
-      if (!child) launch();
+      if (!child && (status.state !== 'closed' || reshow)) launch();
     });
 
     // 桌面窗口跑在独立的 Electron 里。运行环境缺失、Electron 起不来或中途崩溃都不能静默失败：
@@ -205,6 +223,7 @@ export function apply(ctx, config = {}) {
     };
     const launch = () => {
       if (stopped || child) return;
+      clearTimeout(retryTimer);
       const found = resolveRuntime(env);
       noteStatus({ state: 'starting', tried: found.tried, runtime: found.path, source: found.source, verified: found.verified, stderr: [] });
       if (!found.path) { fail(found.error.split('\n')[0]); return; }
@@ -214,25 +233,55 @@ export function apply(ctx, config = {}) {
         });
       } catch (error) { child = null; fail(`无法启动 Electron：${error.message}`); return; }
       const proc = child;
+      const startup = setTimeout(() => {
+        if (proc !== child || stopped || ready) return;
+        disconnect();
+        child = null;
+        proc.kill();
+        fail('灵动岛启动超时，窗口在 20 秒内未就绪');
+      }, 20000);
+      startup.unref?.();
+      const disconnect = () => {
+        clearTimeout(startup);
+        if (proc !== child) return;
+        ready = visible = false;
+        syncDesks();
+      };
+      proc.once('disconnect', disconnect);
       stderrTail.length = 0;
       proc.stderr.on('data', captureStderr);
-      proc.on('error', error => { if (proc !== child) return; child = null; fail(`无法启动 Electron：${error.message}`); });
+      proc.on('error', error => { if (proc !== child) return; disconnect(); child = null; if (!stopped) fail(`无法启动 Electron：${error.message}`); });
       proc.on('message', msg => {
-        if (msg?.type === 'ready') {
+        if (proc !== child || stopped) return;
+        if (msg?.type === 'ready' && !ready) {
+          clearTimeout(startup);
+          ready = true; visible = msg.visible === true; syncDesks();
           retries = 0; last = '';
-          noteStatus({ state: 'running', announced: false, stderr: [] });
+          noteStatus({ state: 'running', reason: undefined, announced: false, stderr: [] });
           try { rmSync(helpFile, { force: true }); } catch {}
           message({ type: 'prefs', data: prefs }); send(); setTimeout(() => refreshBalance(true), 3000).unref?.();
         }
+        if (!ready) return;
+        if (msg?.type === 'visibility') { visible = msg.visible === true; syncDesks(); publish(); }
+        if (msg?.type === 'stats') {
+          const stats = ledger.stats(['today','7d','30d'].includes(msg.range) ? msg.range : '7d');
+          message({ type: 'stats', requestId: msg.requestId, data: prefs.details ? stats : aggregateStats(stats) });
+          if (!ledger.sessions.size) backfill();
+        }
+        if (msg?.type === 'chat' && typeof msg.id === 'string') {
+          chat.send(msg.sessionId, msg.text, msg.mode).then(result => {
+            if (child === proc && !stopped) { message({ type: 'chat-result', id: msg.id, ...result }); publish(); }
+          });
+        }
+        if (!interactive()) return;
         if(msg?.type==='panel-open') refreshBalance();
         if(msg?.type==='answer' && typeof msg.callId==='string'){ const result = desk.answer(msg.callId, msg.answers, rootsOf(ctx)); message({ type: 'answer-result', callId: msg.callId, ...result }); publish(); }
-        if(msg?.type==='stop' && stopSession(ctx, msg.sessionId)) publish();
+        if(msg?.type==='stop' && stopSession(ctx, msg.sessionId, msg.turnId, store)) publish();
         if(msg?.type==='approve' && typeof msg.id==='string'){ const result = approvals.decide(msg.id, msg.outcome); message({ type: 'approval-result', id: msg.id, ...result }); publish(); }
-        if(msg?.type==='chat' && typeof msg.id==='string'){ chat.send(msg.sessionId, msg.text, msg.mode).then(result => { message({ type: 'chat-result', id: msg.id, ...result }); publish(); }); }
-        if(msg?.type==='stats'){ message({ type: 'stats', data: ledger.stats(['today','7d','30d'].includes(msg.range) ? msg.range : '7d') }); if (!ledger.sessions.size) backfill(); }
       });
       proc.on('exit', (code, signal) => {
         if (proc !== child) return;
+        disconnect();
         const tail = stderrTail.length ? `：${stderrTail.at(-1)}` : '';
         child = null;
         if (stopped) return;

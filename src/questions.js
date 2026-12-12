@@ -11,7 +11,15 @@ const clip = (value, max) => typeof value === 'string' ? value.replace(/[\x00-\x
 /** Whether the island can show a question batch faithfully. */
 export function answerable(questions) {
   return Array.isArray(questions) && questions.length > 0 && questions.length <= 4 &&
-    questions.every(q => q && typeof q.id === 'string' && typeof q.question === 'string' && q.intent === undefined && q.detail === undefined && (q.options ?? []).length <= 8);
+    new Set(questions.map(q => q?.id)).size === questions.length &&
+    questions.every(q => {
+      const options = q?.options ?? [];
+      if (!q || typeof q.id !== 'string' || !q.id || typeof q.question !== 'string' || q.intent !== undefined || q.detail !== undefined) return false;
+      if (!Array.isArray(options) || options.length > 8 || q.question.length > 4000) return false;
+      return options.every(o => typeof o?.label === 'string' && o.label.trim() && o.label.length <= 2000 &&
+        (o.description == null || typeof o.description === 'string' && o.description.length <= 4000)) &&
+        new Set(options.map(o => o.label.trim())).size === options.length;
+    });
 }
 
 /** The island's copy of a question batch: text, header, options and whether several may be picked. */
@@ -19,9 +27,9 @@ export function normalizeQuestions(questions) {
   return questions.map(q => ({
     id: q.id,
     header: clip(q.header, 40),
-    question: clip(q.question, 400),
+    question: clip(q.question, 4000),
     multiSelect: q.multiSelect === true,
-    options: (q.options ?? []).map(o => ({ label: clip(o.label, 80), description: clip(o.description, 140) })).filter(o => o.label)
+    options: (q.options ?? []).map(o => ({ label: o.label, description: clip(o.description, 4000) }))
   }));
 }
 
@@ -56,29 +64,46 @@ export class QuestionDesk {
   constructor(ctx, onChange = () => {}) {
     this.ctx = ctx; this.onChange = onChange; this.open = new Map(); this.enabled = true; this.answered = new Map();
   }
+  get enabled() { return this.active; }
+  set enabled(value) {
+    this.active = !!value;
+    if (!this.active) for (const entry of this.open.values()) entry.handoff();
+  }
   /** Join the answerer waterfall ahead of Harness's own UI. @returns the listener disposer. */
   attach() {
     const desk = this;
-    return this.ctx.on('user-questions/request', function (request, next) { return desk.intercept(request, next); }, { global: true, prepend: true });
+    const off = this.ctx.on('user-questions/request', function (request, next) { return desk.intercept(request, next); }, { global: true, prepend: true });
+    return () => { this.enabled = false; off?.(); };
   }
   intercept(request, next) {
     const callId = request?.wait?.callId, signal = request?.signal;
     // Only timed waits: their closing signal retires the other answerer's card when the island wins.
     if (!this.enabled || request?.wait?.timed !== true || typeof callId !== 'string' || !request.agent?.session || !answerable(request.questions) || signal?.aborted) return next();
     return new Promise((resolve, reject) => {
-      let done = false;
+      let done = false, handedOff = false, unavailable;
       const finish = (settle, value) => {
         if (done) return;
         done = true; this.open.delete(callId); signal?.removeEventListener?.('abort', onAbort); this.onChange(); settle(value);
       };
       const onAbort = () => finish(reject, signal.reason);
       signal?.addEventListener?.('abort', onAbort, { once: true });
-      this.open.set(callId, { callId, agent: request.agent, questions: normalizeQuestions(request.questions), resolve: answers => finish(resolve, { answers }) });
+      this.open.set(callId, {
+        callId, agent: request.agent, questions: normalizeQuestions(request.questions),
+        resolve: answers => finish(resolve, { answers }),
+        handoff: () => {
+          handedOff = true;
+          this.open.delete(callId);
+          if (unavailable) finish(reject, unavailable);
+        }
+      });
       this.onChange();
       let downstream;
       try { downstream = Promise.resolve(next()); } catch (error) { downstream = Promise.reject(error); }
       // Harness's own UI answered first: use its answer. No UI connected: the island stays the answerer.
-      downstream.then(value => finish(resolve, value), error => { if (!noProvider(error)) finish(reject, error); });
+      downstream.then(value => finish(resolve, value), error => {
+        if (!noProvider(error) || handedOff) finish(reject, error);
+        else unavailable = error;
+      });
     });
   }
   /** Questions the island can answer now, newest sessions first. */
@@ -103,6 +128,7 @@ export class QuestionDesk {
    * @returns `{ ok: true }`, or `{ ok: false, reason }` with a short user-facing reason.
    */
   answer(callId, answers, roots = []) {
+    if (!this.enabled) return { ok: false, reason: '请在 Harness 中回答' };
     const open = this.open.get(callId);
     const row = open ? { state: 'open', questions: open.questions } : this.list(roots).find(r => r.callId === callId);
     if (!row) return { ok: false, reason: '这个问题已经回答过或已关闭' };

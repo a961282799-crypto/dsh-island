@@ -67,3 +67,50 @@ test('call summaries show what is being approved',()=>{
   assert.equal(callDetail(session([toolCall('a','bash',{command:'ls'}),toolCall('b','edit',{path:'x'})]),'a').text,'ls');
   assert.equal(callDetail(session(),'zz'),null);
 });
+
+test('missing, shortened, mismatched and partial approvals permit rejection only, even via direct IPC', async()=>{
+  for(const event of [null,toolCall('c','bash',{command:'a'.repeat(601)}),toolCall('c','bash',{path:'x'.repeat(301)}),
+    toolCall('c','bash',{url:'x'.repeat(301)}),toolCall('c','bash',{command:'run',cwd:'elsewhere'}),
+    toolCall('c','bash',{command:'abc\u202edef'}),toolCall('c','write',{path:'x'})]){
+    const agent={session:session(event?[event]:[])},desk=new ApprovalDesk(fakeCtx([agent]));
+    const pending=desk.intercept({agent,toolName:'bash',callId:'c'},async()=>'unavailable');
+    const [row]=desk.list();
+    assert.equal(desk.decide(row.id,'allowed-once').ok,false);
+    assert.equal(desk.decide(row.id,'rejected').ok,true);
+    assert.equal(await pending,'rejected');
+  }
+  assert.equal(summarizeCall('bash',{command:'a'.repeat(600)}).incomplete,undefined);
+  assert.equal(summarizeCall('bash',{path:'wrong field'}).incomplete,true);
+  assert.equal(summarizeCall('edit',{path:'only a filename'}).incomplete,true);
+  assert.equal(summarizeCall('custom',{command:'unknown operation'}).incomplete,true);
+  assert.equal(summarizeCall('pwsh',{command:'a\u200bb'}).incomplete,true);
+  const agent={session:session([toolCall('c','bash',{command:'echo hi'})])};
+  const desk=new ApprovalDesk(fakeCtx([agent]));
+  const pending=desk.intercept({agent,toolName:'bash',callId:'c',reason:'长'.repeat(301)},async()=>'unavailable');
+  const [row]=desk.list();
+  assert.equal(desk.decide(row.id,'allowed-once').ok,false);
+  desk.decide(row.id,'rejected');
+  assert.equal(await pending,'rejected');
+});
+
+test('disable, detach or renderer loss hands requests back without cancelling a live Harness card', async()=>{
+  const agent={session:session([toolCall('c','bash',{command:'echo hi'})])};
+  for(const first of [true,false]){
+    const desk=new ApprovalDesk(fakeCtx([agent])),off=desk.attach();
+    const result=desk.intercept({agent,toolName:'bash',callId:'c'},async()=>'unavailable');
+    const [row]=desk.list();
+    if(first)await Promise.resolve();
+    off();
+    assert.equal(await result,'unavailable');
+    desk.enabled=true;
+    assert.equal(desk.decide(row.id,'allowed-once').ok,false);
+  }
+  const desk=new ApprovalDesk(fakeCtx([agent]));
+  const {promise,resolve}=Promise.withResolvers();
+  const request={agent,toolName:'bash',callId:'c'};
+  const result=desk.intercept(request,()=>promise);
+  desk.enabled=false;
+  assert.equal(request.signal.aborted,false);
+  resolve('rejected');
+  assert.equal(await result,'rejected');
+});
