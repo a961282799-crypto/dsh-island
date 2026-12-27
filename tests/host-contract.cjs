@@ -39,10 +39,10 @@ async function main(){
   const manifest=require('../package.json');
   const {evaluatePluginCompatibility}=req('@deepseek-ai/dsh-app-boot');
   const {compatibility}=require('../scripts/compatibility.cjs');
-  for (const [version, expected] of [['0.2.1-rc.5',false],['0.2.2-rc.1',true],['0.2.2-rc.5',true],['0.3.0-rc.1',true],['0.3.0',false]]) {
+  for (const [version, expected] of [['0.2.1-rc.5',false],['0.2.2-rc.1',true],['0.2.2-rc.5',true],['0.3.0-rc.1',true],['0.3.0',true],['0.4.0-rc.1',true],['0.4.1',true],['0.5.0-rc.1',false],['0.5.0',false]]) {
     assert.equal(compatibility(req,manifest,version).compatible,expected,version);
   }
-  console.log('PASS installer compatibility matches Harness for five host versions');
+  console.log('PASS installer compatibility matches Harness for nine host versions');
   const {satisfies}=req('semver');
   assert.equal(evaluatePluginCompatibility(manifest),undefined);
   assert.equal(satisfies(req('./package.json').version,manifest.peerDependencies['@deepseek-ai/dsh'],{includePrerelease:true}),true);
